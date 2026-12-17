@@ -642,6 +642,8 @@ export default function LearnSession() {
   const [kanaMode, setKanaMode] = useState<KanaInputMode>('hiragana');
   const [quizOptions, setQuizOptions] = useState<string[]>([]);
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set()); //  ã lưu Firestore
+  const [doneSaveState, setDoneSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const doneSavePromiseRef = useRef<Promise<void> | null>(null);
   const [correctCounts, setCorrectCounts] = useState<Map<string, number>>(new Map());
   const [isViewingMistakeDetail, setIsViewingMistakeDetail] = useState(false);
   const [showClozeTranslation, setShowClozeTranslation] = useState(false);
@@ -1046,21 +1048,34 @@ export default function LearnSession() {
     setPhase('done');
     if (!user) return;
     if (modeParam === 'new') {
-      const { batchSyncProgressToFirestore } = await import('../../lib/srs/firestoreSync');
-      const { recordSrsExp } = await import('../../lib/srs/pointsEngine');
-      const newProgresses = sessionItemsRef.current.map(raw =>
-        createGraduatedProgress(raw.id, courseIdParam, (course?.subject || 'vocab') as SRSSubject)
-      );
+      // Lưu tiến độ trước rồi mới cho "Học Tiếp": nếu bấm khi chưa lưu xong,
+      // phiên sau đọc lại Firestore chưa có các từ này nên lặp lại đúng bài vừa học.
+      setDoneSaveState('saving');
+      const run = (async () => {
+        const { batchSyncProgressToFirestore } = await import('../../lib/srs/firestoreSync');
+        const { recordSrsExp } = await import('../../lib/srs/pointsEngine');
+        const newProgresses = sessionItemsRef.current.map(raw =>
+          createGraduatedProgress(raw.id, courseIdParam, (course?.subject || 'vocab') as SRSSubject)
+        );
 
-      await batchSyncProgressToFirestore(user.uid, newProgresses);
+        const ok = await batchSyncProgressToFirestore(user.uid, newProgresses);
+        if (!ok) {
+          setDoneSaveState('error');
+          return;
+        }
+        const ids = new Set([...savedIdsRef.current, ...newProgresses.map(p => p.itemId)]);
+        savedIdsRef.current = ids;
+        setSavedIds(ids);
 
-      let expGained = 0;
-      for (let i = 0; i < newProgresses.length; i++) {
-        expGained += await recordSrsExp(user.uid, 'new', courseIdParam, 1);
-      }
-      setSessionTotalExp(expGained);
-      setSavedIds(new Set(newProgresses.map(p => p.itemId)));
-      savedIdsRef.current = new Set(newProgresses.map(p => p.itemId));
+        let expGained = 0;
+        for (let i = 0; i < newProgresses.length; i++) {
+          expGained += await recordSrsExp(user.uid, 'new', courseIdParam, 1);
+        }
+        setSessionTotalExp(prev => prev + expGained);
+        setDoneSaveState('saved');
+      })();
+      doneSavePromiseRef.current = run;
+      await run;
     }
   }, [user, modeParam, courseIdParam, course]);
   useEffect(() => { handleBatchDoneRef.current = handleBatchDone; }, [handleBatchDone]);
@@ -2358,7 +2373,7 @@ export default function LearnSession() {
               <div className="w-20 h-20 mx-auto rounded-3xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-4xl shadow-lg shadow-indigo-200 dark:shadow-indigo-900/50">🎉</div>
               <div>
                 <h2 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">Tuyệt vời! 🎊</h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5">{modeParam === 'review' ? `Bạn đã ôn tập xong ${savedIds.size} từ vựng.` : `Bạn đã nạp thành công ${savedIds.size} từ vựng vào bộ nhớ.`}</p>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5">{modeParam === 'review' ? `Bạn đã ôn tập xong ${savedIds.size} từ vựng.` : doneSaveState === 'saving' ? 'Đang lưu tiến độ…' : doneSaveState === 'error' ? 'Chưa lưu được tiến độ (mất mạng?). Bấm "Học Tiếp" sẽ học lại bài này.' : `Bạn đã nạp thành công ${savedIds.size} từ vựng vào bộ nhớ.`}</p>
               </div>
               
               <div className="bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-700/50 rounded-2xl p-4 space-y-3 text-left">
@@ -2376,16 +2391,23 @@ export default function LearnSession() {
                 <button onClick={goBack} className="flex-1 py-3.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-2xl font-semibold text-sm hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors border-2 border-transparent">
                   Quay Về
                 </button>
-                <button onClick={() => {
+                <button
+                  disabled={doneSaveState === 'saving'}
+                  onClick={async () => {
+                  if (doneSavePromiseRef.current) await doneSavePromiseRef.current;
+                  doneSavePromiseRef.current = null;
+                  setDoneSaveState('idle');
                   setPhase('preview');
                   setPreviewItemIdx(0);
                   setCurrentQIdx(0);
                   setTestQueue([]);
                   setSavedIds(new Set());
+                  savedIdsRef.current = new Set();
+                  setSessionTotalExp(0);
                   setRefreshKey(k => k + 1);
                 }}
-                  className="flex-1 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl font-bold text-sm flex items-center justify-center gap-1.5 transition-all shadow-md shadow-indigo-200 dark:shadow-indigo-900/40 active:scale-95 border-2 border-indigo-600">
-                  <RotateCcw size={16} /> {modeParam === 'review' ? 'Ôn Tiếp' : 'Học Tiếp'}
+                  className="flex-1 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl font-bold text-sm flex items-center justify-center gap-1.5 transition-all shadow-md shadow-indigo-200 dark:shadow-indigo-900/40 active:scale-95 border-2 border-indigo-600 disabled:opacity-60 disabled:cursor-wait">
+                  <RotateCcw size={16} /> {doneSaveState === 'saving' ? 'Đang lưu…' : modeParam === 'review' ? 'Ôn Tiếp' : 'Học Tiếp'}
                 </button>
               </div>
             </motion.div>

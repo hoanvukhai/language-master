@@ -117,8 +117,8 @@ export async function syncWordToFirestore(
 export async function batchSyncProgressToFirestore(
   userId: string,
   progressList: WordProgress[]
-): Promise<void> {
-  if (progressList.length === 0) return;
+): Promise<boolean> {
+  if (progressList.length === 0) return true;
 
   try {
     const batch = writeBatch(db);
@@ -134,8 +134,10 @@ export async function batchSyncProgressToFirestore(
     });
 
     await batch.commit();
+    return true;
   } catch (err) {
     console.error('Error batch syncing to Firestore:', err);
+    return false;
   }
 }
 
